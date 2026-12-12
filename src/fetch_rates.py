@@ -21,6 +21,8 @@ Usage:
 
 import argparse
 import csv
+import math
+import re
 import json
 import sys
 import time
@@ -107,7 +109,17 @@ def fetch_rates(from_date: str, to_date: str) -> dict:
     _check_status(first)
     payload = _payload(first)
     pagination = first.get("pagination") or {}
-    total_pages = int(pagination.get("pages") or 1)
+    if not isinstance(pagination, dict):
+        raise FetchError(f"Unexpected NRB pagination block: {pagination!r}")
+    try:
+        total_pages = int(pagination.get("pages") or 1)
+    except (TypeError, ValueError):
+        raise FetchError(
+            f"Unexpected NRB page count: {pagination.get('pages')!r}") from None
+    # A year of daily rates at 100 per page needs at most 4 pages. A
+    # larger claim is a broken or hostile response, not a fetch plan.
+    if not 1 <= total_pages <= 20:
+        raise FetchError(f"Refusing implausible NRB page count: {total_pages}")
     for page in range(2, total_pages + 1):
         page_data = _fetch_page(from_date, to_date, page=page)
         _check_status(page_data)
@@ -118,8 +130,11 @@ def fetch_rates(from_date: str, to_date: str) -> dict:
 
 def _check_status(data: dict) -> None:
     """Raise FetchError unless the API reports success."""
-    if not isinstance(data, dict) or data.get("status", {}).get("code") != 200:
-        raise FetchError(f"NRB API error: {data.get('errors', data.get('status'))}")
+    status = data.get("status") if isinstance(data, dict) else None
+    code = status.get("code") if isinstance(status, dict) else None
+    if code != 200:
+        detail = data.get("errors", status) if isinstance(data, dict) else data
+        raise FetchError(f"NRB API error: {detail}")
 
 
 def _payload(data: dict) -> list:
@@ -142,22 +157,58 @@ def to_tidy_rows(payload: list[dict]) -> list[dict]:
     """
     rows = []
     skipped = 0
+    seen = set()
     for day in payload:
+        if not isinstance(day, dict):
+            skipped += 1
+            continue
         day_date = day.get("date")
+        if not isinstance(day_date, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}", day_date):
+            skipped += len(day.get("rates") or [])
+            continue
+        try:
+            date.fromisoformat(day_date)
+        except ValueError:
+            skipped += len(day.get("rates") or [])
+            continue
         for rate in day.get("rates") or []:
+            if not isinstance(rate, dict):
+                skipped += 1
+                continue
             currency = rate.get("currency") or {}
+            if not isinstance(currency, dict):
+                skipped += 1
+                continue
             try:
-                unit = int(currency["unit"])
+                raw_unit = currency["unit"]
+                if isinstance(raw_unit, bool) or (
+                        isinstance(raw_unit, float)
+                        and not raw_unit.is_integer()):
+                    raise ValueError("unit is not a whole number")
+                unit = int(raw_unit)
                 buy = float(rate["buy"])
                 sell = float(rate["sell"])
-                iso3 = str(currency["iso3"])
-                name = str(currency["name"])
+                iso3 = str(currency["iso3"]).strip().upper()
+                name = str(currency["name"]).strip()
             except (KeyError, TypeError, ValueError):
                 skipped += 1
                 continue
-            if unit <= 0 or buy <= 0 or sell <= 0 or sell < buy:
+            # NaN fails every comparison below, so without isfinite a
+            # "nan" buy or "inf" sell sailed through into the CSV and
+            # poisoned every statistic computed from it.
+            if (unit <= 0 or not math.isfinite(buy) or not math.isfinite(sell)
+                    or buy <= 0 or sell <= 0 or sell < buy
+                    or not re.fullmatch(r"[A-Z]{3}", iso3) or not name):
                 skipped += 1
                 continue
+            key = (day_date, iso3)
+            if key in seen:
+                # Same currency twice for one day (e.g. overlapping
+                # pages) would corrupt daily % changes and volatility.
+                skipped += 1
+                continue
+            seen.add(key)
             rows.append(
                 {
                     "date": day_date,
@@ -181,7 +232,11 @@ def check_coverage(payload: list[dict], from_date: date, to_date: date) -> None:
             "The range may fall on holidays, or NRB may not have published "
             "rates for those dates yet."
         )
-    dates = [d.get("date") for d in payload]
+    dates = [d.get("date") for d in payload
+             if isinstance(d, dict) and isinstance(d.get("date"), str)
+             and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d["date"])]
+    if not dates:
+        raise FetchError("NRB returned no dated rate days in its payload.")
     if min(dates) < from_date.isoformat() or max(dates) > to_date.isoformat():
         print(
             "Warning: NRB returned dates outside the requested range "

@@ -94,7 +94,8 @@ nrb-forex-analysis/
 ├── tests/
 │   ├── test_fetch_rates.py    # parsing, validation, pagination, errors
 │   ├── test_analyze.py        # rounding, validation, finding regressions
-│   └── test_data_integrity.py # CSV vs raw API response, row by row
+│   ├── test_data_integrity.py # CSV vs raw API response, row by row
+│   └── test_audit.py        # December 2026 deep audit regressions
 ├── data/
 │   ├── nrb_forex_raw_2026-11-10_to_2026-12-10.json
 │   └── nrb_forex_rates_2026-11-10_to_2026-12-10.csv
@@ -116,6 +117,28 @@ nrb-forex-analysis/
   the sell rate - a simple descriptive measure, not a forecast.
 - This is a descriptive analysis only; it makes no prediction about where
   rates will go next.
+
+## December 2026 deep audit fixes
+
+A line by line audit reproduced and fixed several ways bad data could
+slip through, each pinned by a regression test in `tests/test_audit.py`.
+Published findings and `output/summary.csv` are unchanged.
+
+- NaN and infinite buy or sell rates passed tidy conversion, because
+  NaN fails every comparison. They are now rejected as malformed,
+  along with fractional units, empty currency codes, undated days,
+  and duplicate rows for the same currency and day.
+- The analyser now rejects zero or negative buy rates (which made the
+  spread percentage infinite), duplicate currency days, and
+  unparseable dates, instead of computing statistics from them.
+- A currency seen on a single day reported NaN volatility in
+  `summary.csv`; it now reports 0.0.
+- Malformed API status or pagination blocks raised raw tracebacks or
+  could send the fetcher through thousands of pages; both now fail
+  with a clean error.
+- The latest CSV is chosen by the window end date in its filename,
+  and the matplotlib Agg backend is selected before pyplot loads, so
+  chart generation works on headless machines.
 
 ## License
 

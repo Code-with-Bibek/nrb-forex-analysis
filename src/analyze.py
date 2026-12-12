@@ -34,10 +34,11 @@ import sys
 from pathlib import Path
 
 import matplotlib
-import matplotlib.pyplot as plt
-import pandas as pd
 
-matplotlib.use("Agg")
+matplotlib.use("Agg")  # must be set before pyplot is imported
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -69,7 +70,13 @@ def load_latest_csv(explicit: str | None) -> pd.DataFrame:
             raise SystemExit(
                 "No rates CSV found in data/. Run: python src/fetch_rates.py"
             )
-        path = csvs[-1]
+        # Pick by the window END date in the filename, not plain name
+        # order: sorting names compares the start date first, so a
+        # narrow recent window would beat a wider window ending later.
+        def _end_date(p):
+            parts = p.stem.rsplit("_to_", 1)
+            return parts[1] if len(parts) == 2 else ""
+        path = max(csvs, key=lambda p: (_end_date(p), p.name))
     print(f"Loading {path}")
     df = pd.read_csv(path, parse_dates=["date"])
     validate_frame(df, path)
@@ -88,8 +95,21 @@ def validate_frame(df: pd.DataFrame, path: Path) -> None:
         )
     if df[["buy_per_unit_npr", "sell_per_unit_npr"]].isna().any().any():
         raise SystemExit(f"Error: {path} contains missing buy/sell values.")
+    if df["date"].isna().any():
+        raise SystemExit(f"Error: {path} contains unparseable dates.")
+    numeric = df[["buy_per_unit_npr", "sell_per_unit_npr"]].apply(
+        pd.to_numeric, errors="coerce")
+    if numeric.isna().any().any() or not np.isfinite(numeric).all().all():
+        raise SystemExit(f"Error: {path} contains non-numeric or infinite rates.")
+    if (df["buy_per_unit_npr"] <= 0).any():
+        # A zero buy rate makes the spread percentage infinite.
+        raise SystemExit(f"Error: {path} contains non-positive buy rates.")
     if (df["sell_per_unit_npr"] <= 0).any():
         raise SystemExit(f"Error: {path} contains non-positive sell rates.")
+    if df.duplicated(subset=["date", "currency"]).any():
+        raise SystemExit(
+            f"Error: {path} contains duplicate rows for a currency and "
+            "date, which would corrupt daily change and volatility.")
     if (df["sell_per_unit_npr"] < df["buy_per_unit_npr"]).any():
         print(
             "Warning: some rows have a sell rate below the buy rate.",
@@ -134,7 +154,7 @@ def currency_summary(df: pd.DataFrame) -> pd.DataFrame:
         rows.append(
             {
                 "currency": code,
-                "name": group["currency_name"].iloc[0],
+                "name": group["currency_name"].iloc[-1],
                 "latest_date": group["date"].iloc[-1].date().isoformat(),
                 "latest_buy_npr": round_rate(group["buy_per_unit_npr"].iloc[-1]),
                 "latest_sell_npr": round_rate(last),
@@ -144,8 +164,14 @@ def currency_summary(df: pd.DataFrame) -> pd.DataFrame:
                 "avg_spread_npr": round(
                     (group["sell_per_unit_npr"] - group["buy_per_unit_npr"]).mean(), 4
                 ),
-                "volatility_pct": round(daily_change_pct.std(), 3),
-                "max_daily_move_pct": round(daily_change_pct.abs().max(), 2),
+                # A currency seen on a single day has no daily moves;
+                # report 0.0 instead of leaking NaN into summary.csv.
+                "volatility_pct": round(
+                    daily_change_pct.std() if daily_change_pct.notna().sum() > 1
+                    else 0.0, 3),
+                "max_daily_move_pct": round(
+                    daily_change_pct.abs().max()
+                    if daily_change_pct.notna().any() else 0.0, 2),
             }
         )
     summary = pd.DataFrame(rows)
